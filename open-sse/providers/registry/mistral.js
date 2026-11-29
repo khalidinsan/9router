@@ -24,6 +24,12 @@ export default {
       // `402 billing_api_budget_exhausted` (2303) even when the Vibe allowance
       // is untouched. The field is what the Vibe client itself sends.
       vibeCodeBilling: true,
+      // With reasoning enabled (reasoning_effort / thinking models) this
+      // upstream streams `delta.content` as content *parts* — array of
+      // {type:"thinking"} / {type:"text"} — which is not valid on an OpenAI
+      // delta. The stream layer flattens it into content:string +
+      // reasoning_content:string for every client format.
+      flattenDeltaContentParts: true,
     },
   },
   models: [

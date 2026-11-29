@@ -9,6 +9,8 @@ import { HTTP_STATUS } from "../../config/runtimeConfig.js";
 import { parseSSEToOpenAIResponse } from "./sseToJsonHandler.js";
 import { normalizeNativeToolCalls } from "../../utils/nativeToolCalls.js";
 import { unwrapClineEnvelope } from "../../shared/clineEnvelope.js";
+import { flattenMessageContentParts } from "../../providers/mistralStream.js";
+import { PROVIDERS } from "../../config/providers.js";
 import { buildRequestDetail, extractRequestConfig, extractUsageFromResponse, saveUsageStats, formatDoneLine, fillEstimatedTokens } from "./requestDetail.js";
 import { appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
 import { decloakToolNames } from "../../utils/claudeCloaking.js";
@@ -270,6 +272,13 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   // bare OpenAI body and usage tracking sees data.usage. No-op unless the
   // provider opts in via transport.quirks.clineEnvelope.
   responseBody = unwrapClineEnvelope(responseBody, provider);
+
+  // Lanes that answer with content *parts* on message.content (Mistral with
+  // reasoning on): flatten to content:string + reasoning_content, the shape
+  // every client format and the usage accounting expect.
+  if (PROVIDERS[provider]?.quirks?.flattenDeltaContentParts) {
+    flattenMessageContentParts(responseBody);
+  }
 
   reqLogger.logProviderResponse(providerResponse.status, providerResponse.statusText, providerResponse.headers, responseBody);
   if (onRequestSuccess) {
