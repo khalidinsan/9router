@@ -11,7 +11,6 @@ export default function Toggle({
   disabled = false,
   size = "md",
   className,
-  title,
   ...props
 }) {
   const sizes = {
@@ -40,7 +39,6 @@ export default function Toggle({
         title={title}
         disabled={disabled}
         onClick={handleClick}
-        title={title}
         {...props}
         className={cn(
           "relative inline-flex shrink-0 cursor-pointer rounded-full",
