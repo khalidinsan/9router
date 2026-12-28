@@ -47,7 +47,7 @@ export default function Navigation({ brandName = "9Router", logoUrl = null, auth
         <div className="flex items-center gap-4">
           <button
             onClick={() => router.push(ctaHref)}
-            className="hidden sm:flex h-9 items-center justify-center rounded-lg px-4 bg-[#e56a4a] hover:bg-[#c24a2f] transition-all text-[#1a1a1a] text-sm font-bold shadow-[var(--shadow-soft)]"
+            className="hidden sm:flex h-9 items-center justify-center rounded-lg px-4 bg-primary hover:bg-primary-hover transition-all text-on-primary text-sm font-bold shadow-[var(--shadow-soft)]"
           >
             {ctaLabel}
           </button>
@@ -77,7 +77,7 @@ export default function Navigation({ brandName = "9Router", logoUrl = null, auth
             <a className="text-white/70 hover:text-white text-sm font-medium transition-colors" href="https://github.com/decolua/9router" target="_blank" rel="noopener noreferrer">GitHub</a>
             <button
               onClick={() => router.push(ctaHref)}
-              className="h-9 rounded-lg bg-[#e56a4a] hover:bg-[#c24a2f] text-[#1a1a1a] text-sm font-bold"
+              className="h-9 rounded-lg bg-primary hover:bg-primary-hover text-on-primary text-sm font-bold"
             >
               {ctaLabel}
             </button>

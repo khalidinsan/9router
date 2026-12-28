@@ -10,7 +10,7 @@
     "dev": "next dev --port 20127",
     "dev:webpack": "next dev --webpack --port 20127",
 "build": "node scripts/safe-next-build.mjs",
-    "build:prod": "node scripts/safe-next-build.mjs && node scripts/prepare-standalone.mjs",
+    "build:prod": "node scripts/build-icon-font.mjs && node scripts/safe-next-build.mjs && node scripts/prepare-standalone.mjs",
     "start": "next start",
     "start:prod": "PORT=${PORT:-20127} HOSTNAME=${NINEROUTER_BIND_HOST:-127.0.0.1} NEXT_PUBLIC_BASE_URL=${NEXT_PUBLIC_BASE_URL:-http://localhost:20127} node .next/standalone/custom-server.js",
     "dev:bun": "bun --bun next dev --webpack --port 20127",

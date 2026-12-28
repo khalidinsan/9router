@@ -109,6 +109,20 @@ export function brandPalette(accent) {
   return palette;
 }
 
+function luminance(hex) {
+  const { r, g, b } = hexToRgb(hex);
+  const [lr, lg, lb] = [r, g, b].map((v) => {
+    const c = v / 255;
+    return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
+}
+
+/** Label colour for accent fills: white unless the accent is too light for it. */
+export function onAccentColor(accent) {
+  return 1.05 / (luminance(cleanAccent(accent)) + 0.05) >= 3 ? "#ffffff" : "#0a0a0a";
+}
+
 function assetPath(type, ext) {
   return path.join(ASSET_DIR, `${type}.${ext}`);
 }

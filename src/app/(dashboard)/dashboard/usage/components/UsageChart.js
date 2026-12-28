@@ -132,7 +132,7 @@ export default function UsageChart({ period = "7d" }) {
             <button
               key={m.value}
               onClick={() => setViewMode(m.value)}
-              className={`px-3 py-1 rounded-full text-sm font-medium transition-colors ${viewMode === m.value ? "bg-primary text-white shadow-sm" : "text-text-muted hover:text-text-main hover:bg-surface-2"}`}
+              className={`px-3 py-1 rounded-full text-sm font-medium transition-colors ${viewMode === m.value ? "bg-primary text-on-primary shadow-sm" : "text-text-muted hover:text-text-main hover:bg-surface-2"}`}
             >
               {m.label}
             </button>
@@ -141,13 +141,13 @@ export default function UsageChart({ period = "7d" }) {
         <div className="grid w-full grid-cols-2 items-center gap-1 rounded-full lg-inset p-1 sm:w-auto">
           <button
             onClick={() => setSplit("total")}
-            className={`px-3 py-1 rounded-full text-sm font-medium transition-colors ${split === "total" ? "bg-primary text-white shadow-sm" : "text-text-muted hover:text-text-main hover:bg-surface-2"}`}
+            className={`px-3 py-1 rounded-full text-sm font-medium transition-colors ${split === "total" ? "bg-primary text-on-primary shadow-sm" : "text-text-muted hover:text-text-main hover:bg-surface-2"}`}
           >
             Total
           </button>
           <button
             onClick={() => setSplit("byKey")}
-            className={`px-3 py-1 rounded-full text-sm font-medium transition-colors ${split === "byKey" ? "bg-primary text-white shadow-sm" : "text-text-muted hover:text-text-main hover:bg-surface-2"}`}
+            className={`px-3 py-1 rounded-full text-sm font-medium transition-colors ${split === "byKey" ? "bg-primary text-on-primary shadow-sm" : "text-text-muted hover:text-text-main hover:bg-surface-2"}`}
           >
             By API Key
           </button>

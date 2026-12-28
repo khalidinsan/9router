@@ -5,7 +5,7 @@ import { ThemeProvider } from "@/shared/components/ThemeProvider";
 import "@/lib/network/initOutboundProxy"; // Auto-initialize outbound proxy env
 import "@/shared/services/bootstrap"; // Auto-run initializeApp (watchdog, auto-resume tunnel)
 import { initConsoleLogCapture } from "@/lib/consoleLogBuffer";
-import { getBranding } from "@/lib/branding";
+import { getBranding, onAccentColor } from "@/lib/branding";
 import { RuntimeI18nProvider } from "@/i18n/RuntimeI18nProvider";
 
 // Hook console immediately at module load time (server-side only, runs once)
@@ -43,7 +43,7 @@ function accentCss(palette, accent) {
   const vars = Object.entries(palette)
     .map(([step, hex]) => `--color-brand-${step}:${hex};`)
     .join("");
-  return `:root:root{${vars}--color-primary:${accent};--color-primary-hover:${palette[600]};}`;
+  return `:root:root{${vars}--color-primary:${accent};--color-primary-hover:${palette[600]};--color-on-primary:${onAccentColor(accent)};}`;
 }
 
 export default async function RootLayout({ children }) {

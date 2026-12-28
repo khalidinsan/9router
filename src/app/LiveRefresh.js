@@ -38,13 +38,13 @@ export default function LiveRefresh({ seconds = 0 }) {
   }, [seconds, router]);
 
   if (!seconds) {
-    return <span className="size-1.5 rounded-full bg-gray-600" title="Live refresh off" />;
+    return <span className="size-1.5 rounded-full bg-text-subtle" title="Live refresh off" />;
   }
 
   return (
     <span
       className={`inline-block size-1.5 rounded-full transition-colors duration-300 ${
-        syncing ? "bg-emerald-400" : "bg-emerald-400/30"
+        syncing ? "bg-success" : "bg-success/30"
       }`}
       title={`Live — refreshing every ${seconds}s`}
     />

@@ -132,7 +132,7 @@ function RouterNode({ data }) {
         9Router
       </span>
       {data.activeCount > 0 && (
-        <span className="topology-router-badge ml-2 px-1.5 py-0.5 rounded-full bg-brand-600 text-white text-xs font-bold tabular-nums">
+        <span className="topology-router-badge ml-2 px-1.5 py-0.5 rounded-full bg-brand-600 text-on-primary text-xs font-bold tabular-nums">
           {data.activeCount}
         </span>
       )}
