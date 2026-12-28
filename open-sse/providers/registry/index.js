@@ -150,6 +150,12 @@ import p155 from "./perch.js";
 import p159 from "./nace.js";
 import p160 from "./sensenova-intl.js";
 import p161 from "./synthetic.js";
+import p162 from "./opendesign-go.js";
+import p163 from "./deeprelay.js";
+import p164 from "./qwencloud.js";
+import p165 from "./desearch.js";
+import p166 from "./google-ai-plan.js";
+import p167 from "./chatgpt.js";
 export default [
   agentrouter,
   p0,
@@ -303,4 +309,10 @@ export default [
   p159,
   p160,
   p161,
+  p162,
+  p163,
+  p164,
+  p165,
+  p166,
+  p167,
 ];

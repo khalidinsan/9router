@@ -39,7 +39,9 @@ describe("antigravity executor — request envelope", () => {
 
   it("preserves systemInstruction instead of folding it into the user turn", () => {
     const out = executor.transformRequest("gemini-3.8-flash-high", baseBody(), true, creds);
-    expect(out.request.systemInstruction.parts[0].text).toBe("You are a coding agent.");
+    // The Antigravity identity leads; the client prompt follows unchanged.
+    expect(out.request.systemInstruction.parts[0].text).toMatch(/^You are Antigravity Agent/);
+    expect(out.request.systemInstruction.parts.at(-1).text).toBe("You are a coding agent.");
     // the user turn keeps only its own content
     expect(out.request.contents[0].parts).toHaveLength(1);
     expect(out.request.contents[0].parts[0].text).toBe("Reply with exactly: OK");

@@ -1,5 +1,8 @@
 import { getApiKeys } from "@/lib/localDb";
+import { isRestrictedKeyModelAllowed } from "@/sse/services/keyAccess.js";
 import { resolveProviderId } from "@/shared/constants/providers.js";
+import { getModelMeta } from "open-sse/config/providerModels.js";
+import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { unwrapClineEnvelope } from "open-sse/shared/clineEnvelope.js";
 import { UPDATER_CONFIG } from "@/shared/constants/config";
 import { getConsistentMachineId } from "@/shared/utils/machineId";
@@ -39,14 +42,23 @@ function createSilentWavFile() {
   return new Blob([buffer], { type: "audio/wav" });
 }
 
-async function getInternalHeaders(connectionId = null, { allowInactive = false } = {}) {
+async function getInternalHeaders(model, connectionId = null, { allowInactive = false } = {}) {
   let apiKey = null;
   try {
     const keys = await getApiKeys();
     // Prefer an unrestricted key so a dashboard model test is not refused just
     // because the first key happens to be restricted.
-    const activeKeys = keys.filter((k) => k.isActive !== false);
-    apiKey = (activeKeys.find((k) => !k.access?.restricted) || activeKeys[0])?.key || null;
+    const activeKeys = keys.filter((k) => k.isActive !== false && k.key);
+    const unrestricted = activeKeys.find((k) => !k.access?.restricted);
+    apiKey = (unrestricted || activeKeys[0])?.key || null;
+    if (!unrestricted) {
+      for (const key of activeKeys) {
+        if (await isRestrictedKeyModelAllowed({ allow: key.access.allow || [] }, model)) {
+          apiKey = key.key;
+          break;
+        }
+      }
+    }
   } catch {}
 
   const headers = { "Content-Type": "application/json" };
@@ -73,7 +85,9 @@ export async function pingModelByKind(
 ) {
   const connectionId = options?.connectionId || null;
   const allowInactive = options?.allowInactive === true;
-  const headers = await getInternalHeaders(connectionId, { allowInactive });
+  // Chat strips the context marker before enforcing key access.
+  const accessModel = kind === "llm" ? stripModelContextMarker(model).model : model;
+  const headers = await getInternalHeaders(accessModel, connectionId, { allowInactive });
   const start = Date.now();
   const pin = connectionId ? { connectionId } : {};
 
@@ -154,15 +168,30 @@ export async function pingModelByKind(
   }
 
   if (kind === "systemone") {
+    const slashIdx = typeof model === "string" ? model.indexOf("/") : -1;
+    const rawProvider = slashIdx > 0 ? model.slice(0, slashIdx) : "";
+    const rawModelId = slashIdx > 0 ? model.slice(slashIdx + 1) : model;
+    const resolvedProvider = rawProvider ? (resolveProviderId(rawProvider) || rawProvider) : "";
+    const meta = resolvedProvider ? (getModelMeta(resolvedProvider, rawModelId) || getModelMeta(rawProvider, rawModelId)) : null;
+    const isFieldsShape = meta?.payloadShape === "fields";
+
     const res = await fetch(`${baseUrl}/api/v1/systemone`, {
       method: "POST",
       headers,
       body: JSON.stringify({
         model,
         state: "Customer: I was charged twice for my order this morning.",
-        questions: {
-          probe: { type: "noul", instructions: "Is the customer reporting a billing problem?" },
-        },
+        ...(isFieldsShape
+          ? {
+              fields: {
+                probe: { type: "text", instructions: "Extract the billing issue reported by the customer." },
+              },
+            }
+          : {
+              questions: {
+                probe: { type: "noul", instructions: "Is the customer reporting a billing problem?" },
+              },
+            }),
       }),
       signal: AbortSignal.timeout(15000),
     });
@@ -176,9 +205,20 @@ export async function pingModelByKind(
       return { ok: false, latencyMs, error: `HTTP ${res.status}${detail ? `: ${String(detail).slice(0, 240)}` : ""}`, status: res.status, ...pin };
     }
 
-    const hasAnswers = parsed?.answers && typeof parsed.answers === "object" && Object.keys(parsed.answers).length > 0;
+    const answerMap = isFieldsShape
+      ? (parsed?.fields || parsed?.values || parsed?.answers || parsed?.result)
+      : parsed?.answers;
+    const hasAnswers = answerMap && typeof answerMap === "object" && Object.keys(answerMap).length > 0;
     if (!hasAnswers) {
-      return { ok: false, latencyMs, status: res.status, error: "Provider returned no answers for this model", ...pin };
+      return {
+        ok: false,
+        latencyMs,
+        status: res.status,
+        error: isFieldsShape
+          ? "Provider returned no extracted fields for this model"
+          : "Provider returned no answers for this model",
+        ...pin,
+      };
     }
     return { ok: true, latencyMs, error: null, status: res.status, ...pin };
   }

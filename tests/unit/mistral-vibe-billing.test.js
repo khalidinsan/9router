@@ -27,9 +27,9 @@ describe("Mistral Vibe billing metadata", () => {
     expect(out.metadata).toMatchObject({ client_name: "some-cli", session_id: "abc", call_source: "vibe_code" });
   });
 
-  it("leaves a Studio key's request untouched", () => {
+  it("marks a Studio key's request too", () => {
     const out = getExecutor("mistral").transformRequest(body(), body(), false, { apiKey: "studio_key", providerSpecificData: {} });
-    expect(out.metadata).toBeUndefined();
+    expect(out.metadata).toEqual({ call_source: "vibe_code" });
   });
 
   it("adds nothing for providers that do not bill this way", () => {

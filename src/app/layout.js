@@ -1,6 +1,5 @@
 import { Inter } from "next/font/google";
-import { GoogleAnalytics } from "@next/third-parties/google";
-import "material-symbols/outlined.css";
+import DeferredGoogleAnalytics from "@/shared/components/DeferredGoogleAnalytics";
 import "./globals.css";
 import { ThemeProvider } from "@/shared/components/ThemeProvider";
 import "@/lib/network/initOutboundProxy"; // Auto-initialize outbound proxy env
@@ -30,7 +29,12 @@ export async function generateMetadata() {
 
 export async function generateViewport() {
   const branding = await getBranding();
-  return { themeColor: branding.accent };
+  return {
+    width: "device-width",
+    initialScale: 1,
+    viewportFit: "cover",
+    themeColor: branding.accent,
+  };
 }
 
 // Only the accent that differs from the shipped stylesheet needs overriding;
@@ -71,7 +75,7 @@ export default async function RootLayout({ children }) {
             {children}
           </RuntimeI18nProvider>
         </ThemeProvider>
-        <GoogleAnalytics gaId={"G-LC959F603F"} />
+        <DeferredGoogleAnalytics gaId={"G-LC959F603F"} />
       </body>
     </html>
   );

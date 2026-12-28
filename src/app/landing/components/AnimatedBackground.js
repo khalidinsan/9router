@@ -1,6 +1,6 @@
 "use client";
 
-export default function AnimatedBackground({ accent = "#f97815" }) {
+export default function AnimatedBackground({ accent = "#e56a4a" }) {
   return (
     <>
       {/* Animated Background */}

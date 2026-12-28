@@ -6,11 +6,13 @@ import { extractCodexAccountInfo, fetchKiroProfileArn } from "../providerHelpers
 
 import claude from "./claude.js";
 import codex from "./codex.js";
+import chatgpt from "./chatgpt.js";
 import xai from "./xai.js";
 import grokCli from "./grok-cli.js";
 import muse from "./muse.js";
 import geminiCli from "./gemini-cli.js";
 import antigravity from "./antigravity.js";
+import googleAiPlan from "./google-ai-plan.js";
 import iflow from "./iflow.js";
 import qoder from "./qoder.js";
 import qoderCn from "./qoder-cn.js";
@@ -34,16 +36,20 @@ import minimaxCode from "./minimax-code.js";
 import minimaxCodeGlobal from "./minimax-code-global.js";
 import nous from "./nous.js";
 import perch from "./perch.js";
+import opencodeConsole from "./opencode-console.js";
+import opendesign from "./opendesign.js";
 
 // Provider configurations
 const PROVIDERS = {
   claude,
   codex,
+  chatgpt,
   xai,
   "grok-cli": grokCli,
   muse,
   "gemini-cli": geminiCli,
   antigravity,
+  "google-ai-plan": googleAiPlan,
   iflow,
   qoder,
   "qoder-cn": qoderCn,
@@ -67,6 +73,10 @@ const PROVIDERS = {
   "minimax-code-global": minimaxCodeGlobal,
   nous,
   perch,
+  // Go and Zen bill through the same OpenCode Console account.
+  "opencode-go": opencodeConsole,
+  "opencode-zen": opencodeConsole,
+  "opendesign-go": opendesign,
 };
 
 export { PROVIDERS };
@@ -133,6 +143,8 @@ export async function generateAuthData(providerName, redirectUri, meta) {
     // (exchangeTokens re-runs prepareConfig, which would otherwise mint a
     // different one). Absent for every other provider — purely additive.
     ...(config.systemId ? { systemId: config.systemId } : {}),
+    // ChatGPT: the nonce binds the ID token to this attempt.
+    ...(config.nonce ? { nonce: config.nonce } : {}),
   };
 }
 
@@ -226,7 +238,14 @@ export async function pollForToken(providerName, deviceCode, codeVerifier, extra
     }
   }
 
-  return { success: false, error: result.data.error, errorDescription: result.data.error_description };
+  return {
+    success: false,
+    error: result.data.error,
+    errorDescription: result.data.error_description,
+    // A provider may mark an answer as unrecoverable (e.g. the credential
+    // needed to poll at all is gone); the client stops polling on this flag.
+    ...(result.fatal ? { fatal: true } : {}),
+  };
 }
 
 // Run-once guard across the process lifetime

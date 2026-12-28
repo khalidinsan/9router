@@ -1,29 +1,25 @@
-import { NextResponse } from "next/server";
 import { getUsageStats } from "@/lib/usageDb";
 import { getQueryTimeZone } from "@/lib/tz";
-
-const VALID_PERIODS = new Set(["today", "24h", "7d", "30d", "60d", "all"]);
+import { parseUsageQuery } from "../usageQuery";
 
 export const dynamic = "force-dynamic";
 
 export async function GET(request) {
   try {
-    const { searchParams } = new URL(request.url);
-    const period = searchParams.get("period") || "7d";
+    const { period, keyId, error } = parseUsageQuery(request);
+    if (error) return Response.json({ error }, { status: 400 });
 
-    if (!VALID_PERIODS.has(period)) {
-      return NextResponse.json({ error: "Invalid period" }, { status: 400 });
-    }
     // Client IANA zone (e.g. ?tz=Asia/Jakarta): day boundaries follow it.
-    const { timeZone, error: tzError } = getQueryTimeZone(searchParams);
-    if (tzError) {
-      return NextResponse.json({ error: tzError }, { status: 400 });
-    }
+    const { timeZone, error: tzError } = getQueryTimeZone(new URL(request.url).searchParams);
+    if (tzError) return Response.json({ error: tzError }, { status: 400 });
 
-    const stats = await getUsageStats(period, timeZone);
-    return NextResponse.json(stats);
+    const result = await getUsageStats(period, keyId, timeZone);
+    if (result === null) {
+      return Response.json({ error: "Unknown keyId" }, { status: 404 });
+    }
+    return Response.json(result);
   } catch (error) {
     console.error("[API] Failed to get usage stats:", error);
-    return NextResponse.json({ error: "Failed to fetch usage stats" }, { status: 500 });
+    return Response.json({ error: "Failed to fetch usage stats" }, { status: 500 });
   }
 }

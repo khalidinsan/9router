@@ -18,12 +18,6 @@ export default {
     validateUrl: "https://api.mistral.ai/v1/models",
     quirks: {
       dropClientMetadata: true,
-      // Vibe-type keys (minted by the Vibe browser sign-in) are metered per
-      // request: without `metadata.call_source = "vibe_code"` the same key is
-      // gated by the organization's Studio api_budget and answers
-      // `402 billing_api_budget_exhausted` (2303) even when the Vibe allowance
-      // is untouched. The field is what the Vibe client itself sends.
-      vibeCodeBilling: true,
       // With reasoning enabled (reasoning_effort / thinking models) this
       // upstream streams `delta.content` as content *parts* — array of
       // {type:"thinking"} / {type:"text"} — which is not valid on an OpenAI
@@ -33,7 +27,10 @@ export default {
     },
   },
   models: [
-    { id: "mistral-large-latest", name: "Mistral Large 3" },
+    { id: "mistral-large-latest", name: "Mistral Large 4" },
+    { id: "mistral-5-nano", name: "Mistral 5 Nano (Preview)" },
+    { id: "mistral-5-flash", name: "Mistral 5 Flash (Preview)" },
+    { id: "zai-glm-5-4", name: "GLM 5.4" },
     { id: "codestral-latest", name: "Codestral" },
     { id: "mistral-medium-latest", name: "Mistral Medium 3" },
     // Third-party model served on the Mistral platform (see

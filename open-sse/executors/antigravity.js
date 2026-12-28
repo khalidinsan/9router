@@ -1,13 +1,23 @@
 import crypto from "crypto";
 import { BaseExecutor } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
-import { OAUTH_ENDPOINTS, ANTIGRAVITY_HEADERS, INTERNAL_REQUEST_HEADER, AG_DEFAULT_TOOLS, AG_TOOL_SUFFIX, ANTIGRAVITY_PROMPT_REWRITES } from "../config/appConstants.js";
-import { HTTP_STATUS } from "../config/runtimeConfig.js";
+import { OAUTH_ENDPOINTS, ANTIGRAVITY_HEADERS, INTERNAL_REQUEST_HEADER, AG_DEFAULT_TOOLS, AG_TOOL_SUFFIX, ANTIGRAVITY_PROMPT_REWRITES, ANTIGRAVITY_DEFAULT_SYSTEM } from "../config/appConstants.js";
+import { GEMINI_ROLE } from "../translator/schema/roles.js";
+import { HTTP_STATUS, STREAM_FIRST_CHUNK_TIMEOUT_MS } from "../config/runtimeConfig.js";
 import { resolveSessionId, toNumericSessionId } from "../utils/sessionManager.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { cleanJSONSchemaForAntigravity, normalizeGeminiContents } from "../translator/formats/gemini.js";
-import { DEFAULT_THINKING_AG_SIGNATURE } from "../config/defaultThinkingSignature.js";
-import { getGeminiThoughtSignatureSync } from "../services/thoughtSignatureStore.js";
+import { GEMINI_LONG_DECODE_MAX_OUTPUT, supportsGeminiLongDecode, wantsGeminiLongDecode, withGeminiLongDecode } from "../utils/geminiLongDecode.js";
+import { isGemini4Model } from "../providers/capabilities.js";
+import { errorResponse } from "../utils/error.js";
+import {
+  buildAntigravityRefusalReplayResponse,
+  fingerprintAntigravityRequest,
+  getActiveAntigravityRefusal,
+  getAntigravity429RequestBudget,
+  isAntigravityRefusalReplay,
+  rememberAntigravity429Refusal,
+} from "../services/antigravity429Guard.js";
 
 // Sanitize function name: Gemini requires [a-zA-Z_][a-zA-Z0-9_.:\-]{0,63}
 function sanitizeFunctionName(name) {
@@ -31,6 +41,9 @@ const ANTIGRAVITY_HEADER_TIMEOUT_MAX_MS = 60_000;
 // Raised from fork's 16k to match upstream model ceilings for long outputs.
 const MAX_ANTIGRAVITY_OUTPUT_TOKENS = 64000;
 const ANTIGRAVITY_IDE_REQUEST_ID_RE = /^agent\/[^/]+\/\d+\/[^/]+\/\d+$/;
+// Claude Code serialises a rolling token-budget notice as a user text block; Vertex
+// rejects it when the same turn is a tool result.
+const TOTAL_TOKENS_BLOCK_RE = /^<total_tokens>[\s\S]*<\/total_tokens>$/;
 
 const ANTIGRAVITY_TRANSIENT_ERROR_PATTERNS = [
   /high\s+traffic/i,
@@ -41,6 +54,83 @@ const ANTIGRAVITY_TRANSIENT_ERROR_PATTERNS = [
   /stream\s+(ended|closed|terminated|interrupted)/i,
   /empty\s+response/i,
 ];
+
+// Antigravity refuses some requests — e.g. a system prompt carrying fingerprinted third-party
+// agent text (see ANTIGRAVITY_PROMPT_REWRITES) — with a bare gRPC RESOURCE_EXHAUSTED: this generic
+// message and no details. Real quota errors carry reset info ("Individual quota reached ... Resets
+// in 1h56m", quotaResetTimeStamp, retryDelay). The bare form repeats for the same body every time,
+// so it is request-scoped: retrying, refreshing quota, or locking the account cannot help.
+const ANTIGRAVITY_BARE_EXHAUSTED_MESSAGE = /^Resource has been exhausted \(e\.g\. check quota\)\.?$/;
+export const ANTIGRAVITY_PROMPT_REJECTED_MESSAGE = "Antigravity rejected this request (upstream 429 RESOURCE_EXHAUSTED with no quota details, so this is not your quota). "
+  + "Antigravity refuses system prompts that carry certain third-party agent text. 9router rewrites the known strings "
+  + "(ANTIGRAVITY_PROMPT_REWRITES) and retries a refused prompt once with the system text moved into the first user turn, "
+  + "but this request was still refused.";
+
+export function isAntigravityPromptRejection(status, bodyText) {
+  if (status !== HTTP_STATUS.RATE_LIMITED || !bodyText) return false;
+  let err;
+  try { err = JSON.parse(bodyText)?.error; } catch { return false; }
+  if (err?.status !== "RESOURCE_EXHAUSTED") return false;
+  if (!ANTIGRAVITY_BARE_EXHAUSTED_MESSAGE.test(String(err.message || "").trim())) return false;
+  return !(Array.isArray(err.details) && err.details.length > 0);
+}
+
+// Read an upstream error body once and keep it readable for later callers. proxyAwareFetch's
+// DNS-bypass path (the default for Antigravity's Google hosts) returns a plain object with no
+// clone(), and its text() drains the socket, so the retry hook, the prompt-rejection check and
+// parseUpstreamError must share a single read. A real Response is cloned and left untouched.
+function readBodyOnce(response) {
+  if (!response?._bodyTextOnce) {
+    const canClone = typeof response?.clone === "function";
+    const read = canClone ? () => response.clone().text()
+      : typeof response?.text === "function" ? response.text.bind(response) : async () => "";
+    const pending = Promise.resolve().then(read).then(t => (typeof t === "string" ? t : ""), () => "");
+    response._bodyTextOnce = pending;
+    if (!canClone) {
+      // The original body is drained now: serve later readers from this read.
+      response.text = () => pending;
+      response.json = async () => JSON.parse(await pending);
+    }
+  }
+  return response._bodyTextOnce;
+}
+
+// Antigravity fingerprints systemInstruction only: the same text sent in a user turn passes (probed
+// live). Returns a copy of the envelope with the system parts moved to the front of the first user
+// turn (normalizeGeminiContents merges the two), or null when there is no system text to move.
+export function moveSystemInstructionToContents(body) {
+  const { systemInstruction, ...request } = body?.request || {};
+  const parts = (systemInstruction?.parts || []).filter(p => typeof p?.text === "string" && p.text.trim());
+  if (parts.length === 0) return null;
+  return { ...body, request: { ...request, contents: [{ role: GEMINI_ROLE.USER, parts }, ...(request.contents || [])] } };
+}
+
+// Vertex (Claude on Cloud Code) requires every tool_use to be followed immediately by its
+// tool_result. In a pure tool-result turn, put the responses first and drop Claude Code's
+// rolling `<total_tokens>` budget block, which Vertex rejects as part of a tool result.
+function normalizeClaudeToolResultTurns(contents) {
+  return contents.map((content) => {
+    if (!content || content.role !== GEMINI_ROLE.USER || !Array.isArray(content.parts)) return content;
+    const hasFunctionResponse = content.parts.some((p) => p && typeof p === "object" && p.functionResponse);
+    if (!hasFunctionResponse) return content;
+    // A turn that also carries functionCall is not a pure tool_result message.
+    if (content.parts.some((p) => p && typeof p === "object" && p.functionCall)) return content;
+
+    const parts = content.parts.filter((p) => !(typeof p?.text === "string" && TOTAL_TOKENS_BLOCK_RE.test(p.text.trim())));
+    const responses = parts.filter((p) => p && typeof p === "object" && p.functionResponse);
+    const others = parts.filter((p) => !(p && typeof p === "object" && p.functionResponse));
+    return { ...content, parts: [...responses, ...others] };
+  });
+}
+
+// Gemini 4 models reject sampling parameters; the native client never sends them.
+function stripGemini4SamplingParams(generationConfig, model) {
+  if (!generationConfig || !isGemini4Model(model)) return generationConfig;
+  delete generationConfig.temperature;
+  delete generationConfig.topP;
+  delete generationConfig.topK;
+  return generationConfig;
+}
 
 const ANTIGRAVITY_TRANSIENT_STATUSES = new Set([
   HTTP_STATUS.SERVER_ERROR,
@@ -123,6 +213,73 @@ function parseImageConfig(model) {
   return config;
 }
 
+// Headers arriving is not a stream: the upstream can accept the request and then never
+// emit an event. Wait for the first SSE chunk so such a request fails over instead of
+// hanging until the global timeout. Peeking keeps the stream intact for the client.
+const ANTIGRAVITY_STREAM_READINESS_TIMEOUT_MS =
+  Number(process.env.ANTIGRAVITY_STREAM_READINESS_TIMEOUT_MS) || STREAM_FIRST_CHUNK_TIMEOUT_MS;
+
+async function peekFirstSseEvent(response, timeoutMs) {
+  const body = response?.body;
+  if (!body || typeof body.getReader !== "function") return { response, timedOut: false };
+
+  const reader = body.getReader();
+  let timer = null;
+  let first;
+  try {
+    first = await Promise.race([
+      reader.read(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("stream-readiness-timeout")), timeoutMs);
+      }),
+    ]);
+  } catch (error) {
+    clearTimeout(timer);
+    try { await reader.cancel(); } catch { /* already released */ }
+    // A client disconnect is not an upstream failure.
+    if (error?.name === "AbortError") throw error;
+    return {
+      response,
+      timedOut: error?.message === "stream-readiness-timeout",
+      failed: true,
+    };
+  }
+  clearTimeout(timer);
+
+  // A clean close before any event is an empty stream, not a success.
+  if (first.done) {
+    try { await reader.cancel(); } catch { /* already released */ }
+    return { response, timedOut: false, failed: true };
+  }
+
+  const stream = new ReadableStream({
+    start(controller) {
+      if (first.done) controller.close();
+      else controller.enqueue(first.value);
+    },
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) controller.close();
+        else controller.enqueue(value);
+      } catch (error) {
+        controller.error(error);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason);
+    },
+  });
+  return {
+    response: new Response(stream, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    }),
+    timedOut: false,
+  };
+}
+
 export class AntigravityExecutor extends BaseExecutor {
   constructor() {
     super("antigravity", PROVIDERS.antigravity);
@@ -142,8 +299,113 @@ export class AntigravityExecutor extends BaseExecutor {
     );
   }
 
+  async execute(args) {
+    let result = await super.execute(args);
+    // A bare 429 RESOURCE_EXHAUSTED (no quota detail) means the upstream refused the
+    // request content. Remember that exact envelope so an identical re-send is answered
+    // locally, then retry once with the system text moved into the first user turn, so a
+    // new fingerprint costs one extra round trip instead of failing every request.
+    // Image requests never send systemInstruction, so there is nothing to move for them.
+    if (result?.response?.status === HTTP_STATUS.RATE_LIMITED && !isImageModel(args.model)) {
+      const rejected = isAntigravityPromptRejection(
+        result.response.status,
+        await readBodyOnce(result.response),
+      );
+      if (rejected) {
+        this.rememberRefusal(result.transformedBody, args.credentials, result.response);
+        const moved = moveSystemInstructionToContents(args.body);
+        if (moved) {
+          args.log?.warn?.("ANTIGRAVITY", "System prompt rejected (fingerprinted third-party text not in ANTIGRAVITY_PROMPT_REWRITES); retrying with it in the first user turn");
+          // The moved body is a new object; carry the 429 budget so this one client
+          // request cannot exceed its upstream-429 allowance across both shapes.
+          const spent = getAntigravity429RequestBudget(args.body);
+          args = { ...args, body: moved };
+          const carried = getAntigravity429RequestBudget(moved);
+          carried.count = spent.count;
+          result = await super.execute(args);
+          if (
+            result?.response?.status === HTTP_STATUS.RATE_LIMITED
+            && isAntigravityPromptRejection(result.response.status, await readBodyOnce(result.response))
+          ) {
+            this.rememberRefusal(result.transformedBody, args.credentials, result.response);
+          }
+        }
+      }
+    }
+    if (!result?.response?.ok) return result;
+
+    // Headers arriving is not a stream: a stalled upstream should fail over instead of
+    // hanging until the global timeout. Streaming clients only — a buffered response
+    // legitimately sends nothing until generation is done.
+    if (args.stream) {
+      const readiness = await peekFirstSseEvent(result.response, ANTIGRAVITY_STREAM_READINESS_TIMEOUT_MS);
+      if (readiness.timedOut) {
+        args.log?.warn?.("ANTIGRAVITY", `Upstream accepted the request but sent no SSE event within ${ANTIGRAVITY_STREAM_READINESS_TIMEOUT_MS}ms`);
+        return {
+          ...result,
+          response: errorResponse(504, "Antigravity accepted the request but returned no stream data before the readiness timeout."),
+        };
+      }
+      if (readiness.failed) {
+        args.log?.warn?.("ANTIGRAVITY", "Upstream stream ended before its first event");
+        return {
+          ...result,
+          response: errorResponse(502, "Antigravity closed the stream before sending any data."),
+        };
+      }
+      result = { ...result, response: readiness.response };
+    }
+
+    // Gemini 4 long decode: Cloud Code takes the token inside the envelope (request.continuationToken).
+    const finalBody = result.transformedBody;
+    if (!wantsGeminiLongDecode(this.provider, finalBody?.model || args.model, finalBody?.request?.generationConfig)) return result;
+    const nextHop = async (continuationToken) =>
+      (await super.execute({ ...args, body: { ...args.body, request: { ...args.body?.request, continuationToken } } })).response;
+    return withGeminiLongDecode(result, { stream: args.stream, nextHop, signal: args.signal, log: args.log });
+  }
+
+  beforeUpstreamFetch(transformedBody, { credentials }) {
+    // Answer an identical re-send locally when the upstream already refused it with 429,
+    // instead of sending the same body to Google again.
+    const active = getActiveAntigravityRefusal(this.refusalKey(transformedBody, credentials));
+    return active ? buildAntigravityRefusalReplayResponse(active) : null;
+  }
+
+  // Cap how many upstream 429s one request may spend across ALL hosts. Once the budget is
+  // gone the 429 goes back to the caller instead of being retried here.
+  beforeUpstreamRetry(response, { body }) {
+    if (response.status !== HTTP_STATUS.RATE_LIMITED) return true;
+    const budget = getAntigravity429RequestBudget(body);
+    budget.count += 1;
+    return budget.count < budget.max;
+  }
+
+  // Remember the exact envelope the upstream refused, so the client re-sending the same
+  // body is answered locally instead of reaching Google again.
+  rememberRefusal(transformedBody, credentials, response) {
+    rememberAntigravity429Refusal(
+      this.refusalKey(transformedBody, credentials),
+      this.parseRetryHeaders(response?.headers),
+    );
+  }
+
+  refusalKey(transformedBody, credentials) {
+    const accountId = credentials?.connectionId || credentials?.email || "unknown";
+    return fingerprintAntigravityRequest(accountId, transformedBody);
+  }
+
   // Parse Antigravity quota error to extract precise resetsAtMs from ErrorInfo/RetryInfo
   parseError(response, bodyText) {
+    // Request-scoped (400): no account lock, no quota refresh, and combos move to their next model.
+    if (isAntigravityPromptRejection(response.status, bodyText)) {
+      return { status: HTTP_STATUS.BAD_REQUEST, message: ANTIGRAVITY_PROMPT_REJECTED_MESSAGE };
+    }
+    // A local replay of a refusal is a verdict on this request, not on the account.
+    if (isAntigravityRefusalReplay(response.status, bodyText)) {
+      let message = bodyText;
+      try { message = JSON.parse(bodyText)?.error?.message || bodyText; } catch { /* keep raw text */ }
+      return { status: HTTP_STATUS.BAD_REQUEST, message };
+    }
     if ((response.status === 429 || response.status === 409) && bodyText) {
       try {
         const json = JSON.parse(bodyText);
@@ -190,12 +452,13 @@ export class AntigravityExecutor extends BaseExecutor {
   // agy sends no X-Machine-Session-Id / Accept / X-Client-* headers; the only
   // extra we keep is x-request-source, which is our own MITM anti-loop flag.
   buildHeaders(credentials, stream = true, sessionId = null) {
-    return {
+    const headers = {
       "Content-Type": "application/json",
       "Authorization": `Bearer ${credentials.accessToken}`,
       "User-Agent": this.config.headers?.["User-Agent"] || ANTIGRAVITY_HEADERS["User-Agent"],
       [INTERNAL_REQUEST_HEADER.name]: INTERNAL_REQUEST_HEADER.value,
     };
+    return headers;
   }
 
   transformRequest(model, body, stream, credentials) {
@@ -251,13 +514,13 @@ export class AntigravityExecutor extends BaseExecutor {
         requestId: buildIdeRequestId({ body: cleanBody, request: { contents, sessionId }, credentials, model: cleanModel, requestType: "image_gen" }),
         request: {
           contents,
-          generationConfig: {
+          generationConfig: stripGemini4SamplingParams({
             temperature: 1.0,
             topP: 0.95,
             topK: 40,
             maxOutputTokens: 8192,
             imageConfig,
-          },
+          }, cleanModel),
           sessionId,
           // No tools, no systemInstruction, no safetySettings for image gen
         },
@@ -275,44 +538,20 @@ export class AntigravityExecutor extends BaseExecutor {
       if (c.parts?.some(p => p.functionResponse)) {
         role = "user";
       }
-      // Strip thought-only parts, keep thoughtSignature on functionCall parts (Gemini 3+ requires it)
-      const parts = c.parts?.filter(p => {
-        if (p.thought && !p.functionCall) return false;
-        if (p.thoughtSignature && !p.functionCall && !p.text) return false;
-        return true;
-      });
-      // Gemini 3+ rejects functionCall parts without thoughtSignature. Clients (Claude Code, IDE)
-      // don't persist thoughtSignature in their history, so backfill from cache or default signature.
-      // In parallel function calls, only the first call needs a signature; siblings stay unsigned.
-      let firstFunctionCallSeen = false;
-      const modifiedParts = parts?.map(p => {
-        if (!p.functionCall) return p;
-        const callId = p.functionCall.id;
-        const cachedSig = callId ? getGeminiThoughtSignatureSync(callId, sessionId, body.model || model) : null;
-        const callSig = p.thoughtSignature || cachedSig || (!firstFunctionCallSeen ? DEFAULT_THINKING_AG_SIGNATURE : undefined);
-        firstFunctionCallSeen = true;
-        if (callSig) {
-          return { ...p, thoughtSignature: callSig };
-        }
-        if (p.thoughtSignature && !cachedSig) {
-          // Unsigned sibling call
-          const { thoughtSignature: _, ...rest } = p;
-          return rest;
-        }
-        return p;
-      });
-
-      return {
-        ...c,
-        role,
-        parts: modifiedParts || parts || [],
-      };
+      // Keep signed parts in their original position; unsigned thought text is not replayable.
+      const parts = c.parts?.filter(p => !p.thought || p.functionCall || p.thoughtSignature || p.thought_signature);
+      return { ...c, role, parts: parts || [] };
     })
     // Drop messages whose parts were stripped to empty (e.g. assistant
     // thinking-only messages with no text/toolCall). Google rejects them
     // with 400 "Request contains an invalid argument".
-    ?.filter(c => (c?.parts?.length ?? 0) > 0);
+    .filter(c => c.parts.length > 0);
     const contents = normalizeGeminiContents(rawContents, model);
+    // Claude on Vertex enforces Anthropic's tool protocol: a tool_result must follow its
+    // tool_use immediately, so tool-result turns lead with the responses.
+    const finalContents = /claude/i.test(body.model || model)
+      ? normalizeClaudeToolResultTurns(contents)
+      : contents;
 
     // Sanitize tool schemas and function names before sending to Antigravity.
     let tools = body.request?.tools;
@@ -351,17 +590,40 @@ export class AntigravityExecutor extends BaseExecutor {
           part.text = part.text.replaceAll(from, to);
         }
       }
+      // A rewrite can leave a part empty; Antigravity rejects empty system parts.
+      requestWithoutTools.systemInstruction.parts = requestWithoutTools.systemInstruction.parts
+        .filter(part => part && Object.keys(part).length > 0 && (typeof part.text !== "string" || part.text.trim()));
+      if (requestWithoutTools.systemInstruction.parts.length === 0) {
+        delete requestWithoutTools.systemInstruction;
+      }
+    }
+
+    // The real client always opens the system prompt with the Antigravity identity.
+    const systemParts = requestWithoutTools.systemInstruction?.parts;
+    const hasAgIdentity = (systemParts || []).some(
+      (part) => typeof part.text === "string" && part.text.includes("You are Antigravity")
+    );
+    if (!hasAgIdentity) {
+      requestWithoutTools.systemInstruction = {
+        ...(requestWithoutTools.systemInstruction || { role: GEMINI_ROLE.USER }),
+        parts: [{ text: ANTIGRAVITY_DEFAULT_SYSTEM }, ...(systemParts || [])]
+      };
     }
 
     const generationConfig = { ...(requestWithoutTools.generationConfig || {}) };
-    if (generationConfig.maxOutputTokens > MAX_ANTIGRAVITY_OUTPUT_TOKENS) {
-      generationConfig.maxOutputTokens = MAX_ANTIGRAVITY_OUTPUT_TOKENS;
+    stripGemini4SamplingParams(generationConfig, body.model || model);
+    // Long-decode models (Hydrogen accepts up to 1M live) keep the client's budget; others stay capped.
+    const outputCap = supportsGeminiLongDecode(this.provider, body.model || model)
+      ? GEMINI_LONG_DECODE_MAX_OUTPUT
+      : MAX_ANTIGRAVITY_OUTPUT_TOKENS;
+    if (generationConfig.maxOutputTokens > outputCap) {
+      generationConfig.maxOutputTokens = outputCap;
     }
 
     const transformedRequest = {
       ...requestWithoutTools,
       generationConfig,
-      ...(contents && { contents }),
+      ...(finalContents && { contents: finalContents }),
       ...(tools && { tools }),
       sessionId,
       safetySettings: undefined,
@@ -440,12 +702,6 @@ export class AntigravityExecutor extends BaseExecutor {
     }
   }
 
-  generateProjectId() {
-    const adj = ["useful", "bright", "swift", "calm", "bold"][Math.floor(Math.random() * 5)];
-    const noun = ["fuze", "wave", "spark", "flow", "core"][Math.floor(Math.random() * 5)];
-    return `${adj}-${noun}-${crypto.randomUUID().slice(0, 5)}`;
-  }
-
   generateSessionId() {
     return crypto.randomUUID() + Date.now().toString();
   }
@@ -521,11 +777,14 @@ export class AntigravityExecutor extends BaseExecutor {
     let retryMs = this.parseRetryHeaders(response.headers);
 
     try {
-      bodyText = await response.clone().text();
+      bodyText = await readBodyOnce(response);
       errorJson = bodyText ? JSON.parse(bodyText) : null;
     } catch {
       // ignore parse errors → fall through to status/message based retry
     }
+
+    // The same body is refused the same way every time — retries only add backoff delay.
+    if (isAntigravityPromptRejection(response.status, bodyText)) return false;
 
     const errorMessage = this.extractErrorMessage(errorJson, bodyText);
 

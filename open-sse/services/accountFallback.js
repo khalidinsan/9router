@@ -323,7 +323,7 @@ function resolveRuleResult(rule, backoffLevel = 0) {
   // Client/request faults (context overflow, bad payload): fail closed to the
   // client once — rotating accounts would only re-send the same oversized body.
   if (rule.shouldFallback === false) {
-    return { shouldFallback: false, cooldownMs: 0 };
+    return { shouldFallback: false, cooldownMs: 0, requestScoped: true };
   }
   if (rule.backoff) {
     const newLevel = Math.min(backoffLevel + 1, BACKOFF_CONFIG.maxLevel);
